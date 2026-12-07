@@ -8,12 +8,16 @@ import { Topbar } from "@/components/layout/topbar";
 import { BottomTabBar } from "@/components/layout/bottom-tab-bar";
 import { CommandPalette } from "@/components/layout/command-palette";
 import { useAuth } from "@/hooks/useAuth";
-import { useQuery } from "convex/react";
+import { useIdleSignOut } from "@/hooks/useIdleSignOut";
+import { useMutation, useQuery } from "convex/react";
 import { api } from "../../../convex/_generated/api";
 import { Loader2, AlertCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ErrorBoundary } from "@/components/common/error-boundary";
 import { StaticDataProvider } from "@/components/providers/static-data-provider";
+import { PlatformViewBanner } from "@/components/layout/platform-view-banner";
+import { OrgBrandProvider } from "@/components/providers/org-brand-provider";
+import { TrialNotice } from "@/components/layout/trial-notice";
 
 const OnboardingTour = dynamic(
   () => import("@/components/onboarding/onboarding-tour").then((m) => m.OnboardingTour),
@@ -41,6 +45,15 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   }, []);
 
   const isForceChangePasswordPage = pathname === "/app/force-change-password";
+  const isPlatformPage = pathname.startsWith("/app/platform");
+
+  // Platform (LayerSync) staff have no organisation of their own. Until they
+  // open one in read-only view, only the Platform page can render — every
+  // other page subscribes to org-scoped queries that would throw.
+  const isPlatformAdmin = !!user?.isPlatformAdmin && !user?.orgId;
+  const inPlatformView = isPlatformAdmin && !!user?.platformViewOrgId;
+  const platformNoOrg = isPlatformAdmin && !user?.platformViewOrgId;
+  const exitViewOrg = useMutation(api.platform.exitViewOrg);
 
   // When the session is valid but getMe returns null, find out why so we can
   // show an accurate message (deactivated account vs. genuinely missing record).
@@ -49,6 +62,17 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     !isLoading && isSessionAuthenticated && user === null ? {} : "skip"
   );
 
+  // A white-label organisation's own colours and logo (null keeps SyncEstate).
+  // Waited for below so the app never flashes the SyncEstate colours first.
+  const themeQueryActive = !isLoading && isSessionAuthenticated && !!user && !user.portalKind;
+  const appTheme = useQuery(api.branding.getAppTheme, themeQueryActive ? {} : "skip");
+  const themeLoading = themeQueryActive && appTheme === undefined;
+
+  useIdleSignOut(isSessionAuthenticated, async () => {
+    await signOut();
+    router.replace("/login");
+  });
+
   // Redirect to login if not authenticated (must be in useEffect to avoid state update during render)
   useEffect(() => {
     if (!isLoading && !isSessionAuthenticated) {
@@ -56,19 +80,42 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     }
   }, [isLoading, isSessionAuthenticated, router]);
 
+  // Portal users (landlords and tenants) have their own app.
+  const isPortalUser = !!user?.portalKind;
+  useEffect(() => {
+    if (!isLoading && isPortalUser) {
+      router.replace("/portal");
+    }
+  }, [isLoading, isPortalUser, router]);
+
   // Redirect to force-change-password if user has resetPasswordOnNextLogin flag
   useEffect(() => {
-    if (!isLoading && user && user.resetPasswordOnNextLogin && !isForceChangePasswordPage) {
+    // Portal users change their password inside the portal instead.
+    if (!isLoading && user && !user.portalKind && user.resetPasswordOnNextLogin && !isForceChangePasswordPage) {
       router.replace("/app/force-change-password");
     }
   }, [isLoading, user, isForceChangePasswordPage, router]);
 
-  // Show loading state while auth session or user data is loading
-  if (isLoading) {
+  // Platform admin with no organisation open → the Platform page is the only home.
+  useEffect(() => {
+    if (!isLoading && user && !user.resetPasswordOnNextLogin && platformNoOrg && !isPlatformPage) {
+      router.replace("/app/platform");
+    }
+  }, [isLoading, user, platformNoOrg, isPlatformPage, router]);
+
+  // The organisation being viewed was deleted underneath us → drop the view.
+  useEffect(() => {
+    if (!isLoading && inPlatformView && org === null) {
+      exitViewOrg().catch(() => {});
+    }
+  }, [isLoading, inPlatformView, org, exitViewOrg]);
+
+  // Show loading state while auth session, user data or the org's theme is loading
+  if (isLoading || themeLoading) {
     return (
       <div className="min-h-screen bg-content-bg flex items-center justify-center">
         <div className="flex flex-col items-center gap-4">
-          <Loader2 className="h-8 w-8 animate-spin text-primary-600" />
+          <Loader2 className="h-8 w-8 animate-spin text-primary-ink" />
           <p className="text-sm text-text-muted">Loading...</p>
         </div>
       </div>
@@ -125,7 +172,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     return (
       <div className="min-h-screen bg-content-bg flex items-center justify-center">
         <div className="flex flex-col items-center gap-4">
-          <Loader2 className="h-8 w-8 animate-spin text-primary-600" />
+          <Loader2 className="h-8 w-8 animate-spin text-primary-ink" />
           <p className="text-sm text-text-muted">Redirecting to login...</p>
         </div>
       </div>
@@ -137,16 +184,24 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     return null;
   }
 
+  if (user.portalKind) {
+    return (
+      <div className="min-h-screen bg-content-bg flex items-center justify-center">
+        <Loader2 className="h-8 w-8 animate-spin text-primary-ink" />
+      </div>
+    );
+  }
+
   // If user must reset password, only allow the force-change-password page (no sidebar/topbar)
   if (user.resetPasswordOnNextLogin) {
     if (isForceChangePasswordPage) {
-      return <>{children}</>;
+      return <OrgBrandProvider theme={appTheme ?? null}>{children}</OrgBrandProvider>;
     }
     // Redirect happens in useEffect above, show loading in the meantime
     return (
       <div className="min-h-screen bg-content-bg flex items-center justify-center">
         <div className="flex flex-col items-center gap-4">
-          <Loader2 className="h-8 w-8 animate-spin text-primary-600" />
+          <Loader2 className="h-8 w-8 animate-spin text-primary-ink" />
           <p className="text-sm text-text-muted">Redirecting...</p>
         </div>
       </div>
@@ -162,9 +217,56 @@ export default function AppLayout({ children }: { children: ReactNode }) {
 
   // Onboarding tour: show for users who haven't completed it yet
   // Default to true for users who don't have the field set (existing users)
-  const showOnboarding = user.showOnboardingInterface !== false && pathname === "/app/dashboard";
+  const showOnboarding =
+    !isPlatformAdmin && user.showOnboardingInterface !== false && pathname === "/app/dashboard";
+
+  // Minimal shell for platform staff with no organisation open: no
+  // StaticDataProvider / Copilot / command palette, all of which subscribe to
+  // org-scoped queries that throw without an org.
+  if (platformNoOrg) {
+    return (
+      <div className="min-h-screen bg-content-bg">
+        <ErrorBoundary sectionName="Sidebar">
+          <Sidebar
+            isAdmin={false}
+            isPlatformAdmin
+            collapsed={collapsed}
+            onToggle={() => setCollapsed((prev) => !prev)}
+            orgName="Platform"
+            mobileOpen={mobileOpen}
+            onMobileClose={() => setMobileOpen(false)}
+          />
+        </ErrorBoundary>
+        <div
+          className="transition-[margin] duration-200 max-md:!ml-0"
+          style={{
+            marginLeft: collapsed
+              ? "var(--sidebar-width-collapsed)"
+              : "var(--sidebar-width)",
+          }}
+        >
+          <Topbar
+            userName={userName}
+            userEmail={user.email || undefined}
+            orgName="LayerSync platform"
+            userTimezone={user.timezone || undefined}
+            isRealAdmin={false}
+            agentMode={false}
+            showNotifications={false}
+            onMobileMenuOpen={() => setMobileOpen(true)}
+          />
+          <div className="px-3 py-4 pb-36 sm:px-6 sm:py-6 md:pb-6">
+            <ErrorBoundary sectionName="Page Content">
+              {isPlatformPage ? children : null}
+            </ErrorBoundary>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
+    <OrgBrandProvider theme={appTheme ?? null}>
     <StaticDataProvider>
     <div className="min-h-screen bg-content-bg">
       {showOnboarding && !tourDismissed && (
@@ -173,6 +275,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
       <ErrorBoundary sectionName="Sidebar">
         <Sidebar
           isAdmin={isAdmin}
+          isPlatformAdmin={isPlatformAdmin}
           collapsed={collapsed}
           onToggle={() => setCollapsed((prev) => !prev)}
           orgName={org?.name}
@@ -188,8 +291,15 @@ export default function AppLayout({ children }: { children: ReactNode }) {
             : "var(--sidebar-width)",
         }}
       >
+<<<<<<< HEAD
         <Topbar userName={userName} userEmail={user.email || undefined} orgName={org?.name} userTimezone={user.timezone || undefined} isRealAdmin={isRealAdmin} agentMode={agentMode} onMobileMenuOpen={() => setMobileOpen(true)} />
         <div className="px-3 py-4 pb-24 sm:px-6 sm:py-6 md:pb-6">
+=======
+        {inPlatformView && <PlatformViewBanner orgName={org?.name} />}
+        {isRealAdmin && <TrialNotice plan={org?.plan} trialEndsAt={org?.trialEndsAt} />}
+        <Topbar userName={userName} userEmail={user.email || undefined} orgName={org?.name} userTimezone={user.timezone || undefined} isRealAdmin={isRealAdmin && !inPlatformView} agentMode={agentMode} onMobileMenuOpen={() => setMobileOpen(true)} />
+        <div className="px-3 py-4 pb-36 sm:px-6 sm:py-6 md:pb-6">
+>>>>>>> upstream/main
           <ErrorBoundary sectionName="Page Content">
             {children}
           </ErrorBoundary>
@@ -197,8 +307,9 @@ export default function AppLayout({ children }: { children: ReactNode }) {
       </div>
       <BottomTabBar />
       <CommandPalette />
-      <CopilotPanel />
+      {!inPlatformView && <CopilotPanel />}
     </div>
     </StaticDataProvider>
+    </OrgBrandProvider>
   );
 }

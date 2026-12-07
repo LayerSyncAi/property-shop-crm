@@ -1,10 +1,19 @@
 import { mutation, query } from "./_generated/server";
 import { v } from "convex/values";
 import { getCurrentUserWithOrg, assertOrgAccess } from "./helpers";
+<<<<<<< HEAD
 import { ZW_AREA_NAMES, canonicalizeArea } from "./lib/locations";
 
 // Curated Zimbabwe area dataset (single source of truth in lib/locations.ts).
 const defaultLocations = ZW_AREA_NAMES;
+=======
+import { CURATED_AREA_NAMES, canonicalizeArea } from "./lib/locations";
+import { seedDefaultLocations } from "./lib/orgDefaults";
+
+// Curated default areas from the configured white-label seed (empty upstream;
+// see convex/lib/areaSeed.ts). syncDefaults tops up orgs from this list.
+const defaultLocations = CURATED_AREA_NAMES;
+>>>>>>> upstream/main
 
 export const list = query({
   handler: async (ctx) => {
@@ -102,22 +111,41 @@ export const remove = mutation({
 export const seedDefaultsIfEmpty = mutation({
   handler: async (ctx) => {
     const user = await getCurrentUserWithOrg(ctx);
-    // Check if org already has locations
+    await seedDefaultLocations(ctx, user.orgId, user._id);
+  },
+});
+
+/**
+ * Idempotently add any curated default areas that an org is missing.
+ * Unlike `seedDefaultsIfEmpty`, this also tops up orgs that were seeded from
+ * the older, smaller dataset, so previously-missing suburbs become available
+ * without disturbing user-added locations. Returns the number inserted.
+ */
+export const syncDefaults = mutation({
+  handler: async (ctx) => {
+    const user = await getCurrentUserWithOrg(ctx);
     const existing = await ctx.db
       .query("locations")
       .withIndex("by_org", (q) => q.eq("orgId", user.orgId))
-      .first();
-    if (existing) return;
+      .collect();
+    const existingNames = new Set(
+      existing.map((loc) => loc.name.trim().toLowerCase())
+    );
 
     const timestamp = Date.now();
+    let inserted = 0;
     for (const name of defaultLocations) {
+      if (existingNames.has(name.toLowerCase())) continue;
       await ctx.db.insert("locations", {
         name,
         createdByUserId: user._id,
         orgId: user.orgId,
         createdAt: timestamp,
       });
+      existingNames.add(name.toLowerCase());
+      inserted++;
     }
+    return { inserted };
   },
 });
 
