@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useAction } from "convex/react";
 import { motion, AnimatePresence } from "framer-motion";
 import { api } from "../../../../../convex/_generated/api";
-import { Id } from "../../../../../convex/_generated/dataModel";
 import { useAuth } from "@/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -16,7 +15,6 @@ import { Badge } from "@/components/ui/badge";
 import { Modal } from "@/components/ui/modal";
 import {
   Table,
-  TableBody,
   TableCell,
   TableHead,
   TableHeader,
@@ -28,9 +26,26 @@ import {
   AlertTriangle,
   UserPlus,
   Pencil,
+  X,
+  Eye,
 } from "lucide-react";
 import { TIMEZONES } from "@/lib/timezones";
 import { animatedToast } from "@/components/ui/animated-toaster";
+import { getErrorMessage } from "@/lib/errors";
+import { cn } from "@/lib/utils";
+import { PhoneMainAction } from "@/components/ui/phone-main-action";
+import { MODULES, type ModuleKey } from "@/config/modules";
+import {
+  AccessChips,
+  AccessEditor,
+  GroupCards,
+  ModuleCards,
+  accessSummary,
+  draftFromPerson,
+  sameDraft,
+  type AccessDraft,
+  type AccessPerson,
+} from "@/components/admin/module-access";
 
 const listVariants = {
   hidden: {},
@@ -49,25 +64,32 @@ interface UserFormData {
   email: string;
   role: "admin" | "agent";
   isActive: boolean;
+  access: AccessDraft;
+  branchId: string;
 }
+
+const emptyAccess: AccessDraft = { groupId: "", extraModules: [], estateRoles: [] };
 
 const defaultFormData: UserFormData = {
   fullName: "",
   email: "",
   role: "agent",
   isActive: true,
+  access: emptyAccess,
+  branchId: "",
 };
 
-type EditingUser = {
-  _id: Id<"users">;
-  fullName?: string;
-  name?: string;
-  email?: string;
-  role: "admin" | "agent";
-  isActive: boolean;
-  timezone?: string;
-  resetPasswordOnNextLogin?: boolean;
-};
+type Tab = "modules" | "groups" | "people";
+const TABS: [Tab, string][] = [
+  ["modules", "Modules"],
+  ["groups", "Groups"],
+  ["people", "People"],
+];
+
+/** A temporary password the email could not deliver, shown to the admin once. */
+type UndeliveredPassword = { name: string; email: string; password: string };
+
+type EditingUser = AccessPerson;
 
 // ── Page ───────────────────────────────────────────────────
 
@@ -76,12 +98,18 @@ export default function UsersPage() {
   const { user, isLoading: authLoading } = useAuth();
 
   // Convex
-  const users = useQuery(api.users.adminListUsers);
+  const overview = useQuery(api.userGroups.overview, user?.role === "admin" ? {} : "skip");
+  const users = overview?.people;
+  const enabledModules = overview?.modules.map((m) => m.key) ?? [];
   const createUser = useAction(api.users.adminCreateUser);
   const setUserActive = useMutation(api.users.adminSetUserActive);
   const setUserRole = useMutation(api.users.adminSetUserRole);
   const setUserTimezone = useMutation(api.users.adminUpdateUserTimezone);
   const resetUserPassword = useAction(api.users.adminResetUserPassword);
+  const setUserAccess = useMutation(api.userGroups.setUserAccess);
+  const setUserBranch = useMutation(api.users.adminSetUserBranch);
+  const branches = useQuery(api.hub.listBranches);
+  const branchName = (id?: string) => branches?.find((b) => b.id === id)?.name;
 
   // Create drawer state
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -93,6 +121,14 @@ export default function UsersPage() {
   const [editingUser, setEditingUser] = useState<EditingUser | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  // Module access being edited in the modal (saved with the footer button)
+  const [accessDraft, setAccessDraft] = useState<AccessDraft>(emptyAccess);
+
+  const [tab, setTab] = useState<Tab>("modules");
+  // "Manage access" on a module card shows the people who can open it.
+  const [moduleFilter, setModuleFilter] = useState<ModuleKey | null>(null);
+
+  const [undelivered, setUndelivered] = useState<UndeliveredPassword | null>(null);
 
   // Row flash state: maps userId to "activate" | "deactivate"
   const [flashingRows, setFlashingRows] = useState<Map<string, "activate" | "deactivate">>(new Map());
@@ -100,14 +136,14 @@ export default function UsersPage() {
   // Redirect non-admin users
   useEffect(() => {
     if (!authLoading && (!user || user.role !== "admin")) {
-      router.replace("/app/dashboard");
+      router.replace("/app/hub");
     }
   }, [authLoading, user, router]);
 
   if (authLoading) {
     return (
       <div className="flex items-center justify-center py-12">
-        <Loader2 className="h-8 w-8 animate-spin text-primary-600" />
+        <Loader2 className="h-8 w-8 animate-spin text-primary-ink" />
       </div>
     );
   }
@@ -144,19 +180,34 @@ export default function UsersPage() {
     setIsSubmitting(true);
     setDrawerError(null);
 
+    const fullName = formData.fullName.trim();
+    const email = formData.email.trim().toLowerCase();
     try {
-      await createUser({
-        fullName: formData.fullName.trim(),
-        email: formData.email.trim().toLowerCase(),
+      const result = await createUser({
+        fullName,
+        email,
         role: formData.role,
         isActive: formData.isActive,
+        estateRoles: formData.role === "agent" ? formData.access.estateRoles : undefined,
+        access:
+          formData.role === "agent"
+            ? {
+                groupId: formData.access.groupId || undefined,
+                extraModules: formData.access.extraModules,
+              }
+            : { extraModules: [] },
+        branchId: formData.branchId || undefined,
       });
       closeDrawer();
-      animatedToast.success(`User created for ${formData.fullName.trim()}`, {
-        description: "They must change their password on first login.",
-      });
+      if (result.tempPassword) {
+        setUndelivered({ name: fullName, email, password: result.tempPassword });
+      } else {
+        animatedToast.success(`Invite emailed to ${fullName}`, {
+          description: "They must choose their own password when they first sign in.",
+        });
+      }
     } catch (err) {
-      setDrawerError(err instanceof Error ? err.message : "Failed to create user");
+      setDrawerError(getErrorMessage(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -166,6 +217,7 @@ export default function UsersPage() {
 
   const openEditModal = (u: EditingUser) => {
     setEditingUser({ ...u });
+    setAccessDraft(draftFromPerson(u, enabledModules));
     setResetConfirmOpen(false);
   };
 
@@ -194,6 +246,51 @@ export default function UsersPage() {
       setIsSaving(false);
     }
   };
+
+
+  const handleBranchChange = async (branchId: string) => {
+    if (!editingUser || (editingUser.branchId ?? "") === branchId) return;
+    setIsSaving(true);
+    const name = userName(editingUser);
+    try {
+      await setUserBranch({ userId: editingUser._id, branchId: branchId || undefined });
+      setEditingUser((prev) => prev ? { ...prev, branchId: branchId || undefined } : prev);
+      animatedToast.success(`Branch updated for ${name}`);
+    } catch (err) {
+      animatedToast.error(`Branch update failed for ${name}`, { description: getErrorMessage(err) });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // The live copy of the person being edited, so the modal shows saved changes.
+  const liveEditing = editingUser ? users?.find((u) => u._id === editingUser._id) ?? editingUser : null;
+
+  const handleSaveAccess = async () => {
+    if (!editingUser) return;
+    setIsSaving(true);
+    const name = userName(editingUser);
+    try {
+      await setUserAccess({
+        userId: editingUser._id,
+        groupId: accessDraft.groupId || undefined,
+        extraModules: accessDraft.extraModules,
+        estateRoles: accessDraft.estateRoles,
+      });
+      const groupName = overview?.groups.find((g) => g._id === accessDraft.groupId)?.name;
+      animatedToast.success(`Module access saved for ${name}`, {
+        description: groupName ? `In the ${groupName} group.` : undefined,
+      });
+      closeEditModal();
+    } catch (err) {
+      animatedToast.error(`Could not save access for ${name}`, { description: getErrorMessage(err) });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const accessDirty =
+    !!liveEditing && liveEditing.role === "agent" && (!liveEditing.usesGroups || !sameDraft(accessDraft, draftFromPerson(liveEditing, enabledModules)));
 
   const handleTimezoneChange = async (timezone: string) => {
     if (!editingUser) return;
@@ -250,11 +347,15 @@ export default function UsersPage() {
     setResetConfirmOpen(false);
     const name = userName(editingUser);
     try {
-      await resetUserPassword({ targetUserId: editingUser._id });
+      const result = await resetUserPassword({ targetUserId: editingUser._id });
       setEditingUser((prev) => prev ? { ...prev, resetPasswordOnNextLogin: true } : prev);
-      animatedToast.success(`Password reset for ${name}`, {
-        description: "User must change password on next login.",
-      });
+      if (result.tempPassword) {
+        setUndelivered({ name, email: editingUser.email ?? "", password: result.tempPassword });
+      } else {
+        animatedToast.success(`New temporary password emailed to ${name}`, {
+          description: "They must change it when they next sign in.",
+        });
+      }
     } catch (err) {
       animatedToast.error(`Password reset failed for ${name}`, {
         description: err instanceof Error ? err.message : "Something went wrong.",
@@ -276,8 +377,11 @@ export default function UsersPage() {
       .slice(0, 2);
   };
 
+  const readOnly = !!overview?.readOnly;
   const sortedUsers = users
-    ? [...users].sort((a, b) => {
+    ? [...users]
+      .filter((u) => !moduleFilter || u.access.some((a) => a.key === moduleFilter))
+      .sort((a, b) => {
         if (a.role !== b.role) return a.role === "admin" ? -1 : 1;
         const nameA = a.fullName || a.name || a.email || "";
         const nameB = b.fullName || b.name || b.email || "";
@@ -287,42 +391,36 @@ export default function UsersPage() {
 
   // ── Render ─────────────────────────────────────────────
 
-  return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h1 className="text-h1">Users</h1>
-          <p className="text-sm text-text-muted">
-            Manage user accounts, roles, and access.
-          </p>
-        </div>
-        <Button onClick={openCreateDrawer} className="h-10 gap-2">
-          <UserPlus className="h-4 w-4" />
-          Create user
-        </Button>
-      </div>
+  const nameOf = (u: AccessPerson) => u.fullName || u.name || "Unknown";
+  const showPeople = (key: ModuleKey) => {
+    setModuleFilter(key);
+    setTab("people");
+  };
 
-      {/* Table */}
-      {users === undefined ? (
-        <div className="flex items-center justify-center py-12">
-          <Loader2 className="h-8 w-8 animate-spin text-primary-600" />
-        </div>
-      ) : sortedUsers.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border py-12">
-          <p className="text-sm text-text-muted mb-4">No users found</p>
+  const peopleList =
+    users === undefined ? (
+      <div className="flex items-center justify-center py-12">
+        <Loader2 className="h-8 w-8 animate-spin text-primary-ink" />
+      </div>
+    ) : sortedUsers.length === 0 && !moduleFilter ? (
+      <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border py-12">
+        <p className="text-sm text-text-muted mb-4">No users found</p>
+        {!readOnly && (
           <Button onClick={openCreateDrawer}>
             <Plus className="mr-2 h-4 w-4" />
-            Create your first user
+            Add your first user
           </Button>
-        </div>
-      ) : (
+        )}
+      </div>
+    ) : (
+      <>
         <div className="hidden md:block rounded-lg border border-border overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>User</TableHead>
-                <TableHead>Email</TableHead>
+                <TableHead>Group</TableHead>
+                <TableHead>Modules they can open</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead className="text-right w-20" />
               </TableRow>
@@ -341,29 +439,35 @@ export default function UsersPage() {
                     key={u._id}
                     variants={rowVariants}
                     layout
-                    className={`h-11 border-b border-[rgba(148,163,184,0.1)] transition-all duration-150 hover:bg-row-hover hover:shadow-[inset_3px_0_0_var(--primary)] ${flashClass}`}
+                    className={`border-b border-[rgba(148,163,184,0.1)] transition-all duration-150 hover:bg-row-hover hover:shadow-[inset_3px_0_0_var(--primary)] ${flashClass}`}
                   >
                     <TableCell>
                       <div className="flex items-center gap-3">
-                        <div className="flex h-9 w-9 items-center justify-center rounded-full bg-primary-600/20 text-xs font-medium text-primary-600">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-600/20 text-xs font-medium text-primary-ink">
                           {getInitials(u.fullName, u.name, u.email)}
                         </div>
-                        <div>
+                        <div className="min-w-0">
                           <p className="font-medium">
-                            {u.fullName || u.name || "Unknown"}
+                            {nameOf(u)}
                             {isCurrentUser && (
                               <span className="ml-2 text-xs text-text-muted">(you)</span>
                             )}
                           </p>
-                          <p className="text-xs text-text-muted capitalize">{u.role}</p>
+                          <p className="text-xs text-text-muted">
+                            {u.email || "—"}
+                            {branchName(u.branchId) ? ` · ${branchName(u.branchId)}` : ""}
+                          </p>
                         </div>
                       </div>
                     </TableCell>
-                    <TableCell className="text-text-muted">
-                      {u.email || "\u2014"}
+                    <TableCell className="text-sm text-text-muted">{accessSummary(u)}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <AccessChips person={u} />
+                      </div>
                     </TableCell>
                     <TableCell>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <AnimatePresence mode="wait">
                           <motion.div
                             key={u.isActive ? "active" : "inactive"}
@@ -383,13 +487,16 @@ export default function UsersPage() {
                       </div>
                     </TableCell>
                     <TableCell className="text-right">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => openEditModal(u)}
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </Button>
+                      {!readOnly && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Edit ${nameOf(u)}`}
+                          onClick={() => openEditModal(u)}
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                      )}
                     </TableCell>
                   </motion.tr>
                 );
@@ -397,48 +504,151 @@ export default function UsersPage() {
             </motion.tbody>
           </Table>
         </div>
-      )}
 
-      {/* Mobile: stacked cards instead of a horizontally scrolling table */}
-      {users !== undefined && sortedUsers.length > 0 && (
+        {/* Mobile: stacked cards instead of a horizontally scrolling table */}
         <motion.div variants={listVariants} initial="hidden" animate="show" className="space-y-3 md:hidden">
           {sortedUsers.map((u) => {
             const isCurrentUser = u._id === user._id;
             return (
-              <div key={u._id} className="rounded-[12px] border border-border-strong bg-card-bg p-4">
+              <div key={u._id} className="rounded-[20px] border border-border bg-card-bg shadow-[var(--shadow-card)] p-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex min-w-0 items-center gap-3">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-600/20 text-xs font-medium text-primary-600">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-600/20 text-xs font-medium text-primary-ink">
                       {getInitials(u.fullName, u.name, u.email)}
                     </div>
                     <div className="min-w-0">
                       <p className="truncate font-medium">
-                        {u.fullName || u.name || "Unknown"}
+                        {nameOf(u)}
                         {isCurrentUser && <span className="ml-2 text-xs text-text-muted">(you)</span>}
                       </p>
-                      <p className="truncate text-xs text-text-muted capitalize">{u.role}{u.email ? ` · ${u.email}` : ""}</p>
+                      <p className="truncate text-xs text-text-muted">
+                        {accessSummary(u)}
+                        {branchName(u.branchId) ? ` · ${branchName(u.branchId)}` : ""}
+                        {u.email ? ` · ${u.email}` : ""}
+                      </p>
                     </div>
                   </div>
-                  <Button variant="ghost" size="sm" aria-label="Edit user" onClick={() => openEditModal(u)}>
-                    <Pencil className="h-4 w-4" />
-                  </Button>
+                  {!readOnly && (
+                    <Button variant="ghost" size="sm" aria-label={`Edit ${nameOf(u)}`} onClick={() => openEditModal(u)}>
+                      <Pencil className="h-4 w-4" />
+                    </Button>
+                  )}
                 </div>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <Badge variant={u.isActive ? "success" : "secondary"}>{u.isActive ? "Active" : "Inactive"}</Badge>
-                  {u.resetPasswordOnNextLogin && <Badge variant="warning">Password reset pending</Badge>}
+                <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                  <AccessChips person={u} />
                 </div>
+                {(!u.isActive || u.resetPasswordOnNextLogin) && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    {!u.isActive && <Badge variant="secondary">Inactive</Badge>}
+                    {u.resetPasswordOnNextLogin && <Badge variant="warning">Password reset pending</Badge>}
+                  </div>
+                )}
               </div>
             );
           })}
         </motion.div>
+      </>
+    );
+
+  return (
+    <div className="space-y-6 pb-24 md:pb-0">
+      {/* Header */}
+      <div className="space-y-1">
+        <h1 className="text-h1">Users</h1>
+        <p className="text-sm text-text-muted">
+          See your agency&apos;s modules, who has access to each one, and your groups.
+        </p>
+      </div>
+
+      {readOnly && (
+        <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-2 px-3 py-2 text-sm">
+          <Eye className="mt-0.5 h-4 w-4 shrink-0 text-text-muted" />
+          <p>
+            You are viewing {overview?.orgName ?? "this agency"} as LayerSync, so changes are switched off here. The
+            agency&apos;s own admins assign groups and modules.
+          </p>
+        </div>
       )}
 
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-[10px] border border-border-strong p-0.5" role="tablist" aria-label="Users views">
+          {TABS.map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={tab === k}
+              onClick={() => setTab(k)}
+              className={cn(
+                "rounded-[8px] px-4 py-1.5 text-sm font-medium",
+                tab === k ? "bg-primary-600 text-primary-foreground" : "text-text-muted hover:text-text"
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {!readOnly && (
+          <Button onClick={openCreateDrawer} className="hidden h-10 gap-2 md:inline-flex">
+            <UserPlus className="h-4 w-4" />
+            Add user
+          </Button>
+        )}
+      </div>
+      {!readOnly && !drawerOpen && !editingUser && (
+        <PhoneMainAction label="Add user" icon={UserPlus} onClick={openCreateDrawer} />
+      )}
+
+      {overview === undefined ? (
+        <div className="flex items-center justify-center py-12">
+          <Loader2 className="h-8 w-8 animate-spin text-primary-ink" />
+        </div>
+      ) : overview === null ? (
+        <p className="text-sm text-text-muted">This organisation could not be found.</p>
+      ) : tab === "modules" ? (
+        <ModuleCards modules={overview.modules} onManage={readOnly ? undefined : showPeople} />
+      ) : tab === "groups" ? (
+        <GroupCards
+          groups={overview.groups}
+          enabledModules={overview.modules.map((m) => m.key)}
+          readOnly={readOnly}
+        />
+      ) : (
+        <div className="space-y-3">
+          {moduleFilter && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="text-text-muted">People who can open</span>
+              <button
+                type="button"
+                onClick={() => setModuleFilter(null)}
+                className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-3 py-1 font-medium ring-1 ring-inset ring-border hover:bg-row-hover"
+                aria-label={`Show everyone, not only ${MODULES[moduleFilter].name}`}
+              >
+                {MODULES[moduleFilter].name}
+                <X className="h-3.5 w-3.5" />
+              </button>
+              {sortedUsers.length === 0 && <span className="text-text-muted">Nobody yet.</span>}
+            </div>
+          )}
+          {peopleList}
+        </div>
+      )}
       {/* ── Edit User Modal ─────────────────────────────── */}
       <Modal
         open={!!editingUser}
         onClose={closeEditModal}
         title={editingUser ? `Edit ${userName(editingUser)}` : "Edit User"}
         description={editingUser?.email || undefined}
+        footer={
+          editingUser && editingUser.role === "agent" ? (
+            <div className="flex items-center justify-between gap-3">
+              <p className="hidden text-xs text-text-muted sm:block">Role, branch and timezone save as you change them.</p>
+              <Button onClick={handleSaveAccess} disabled={isSaving || !accessDirty} className="w-full sm:w-auto">
+                {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save module access"}
+              </Button>
+            </div>
+          ) : undefined
+        }
       >
         {editingUser && (
           <div className="space-y-6">
@@ -455,9 +665,39 @@ export default function UsersPage() {
                 ]}
               />
               <p className="text-xs text-text-muted">
-                Admins can manage users, stages, and all settings.
+                Admins open every module and can manage users, stages and all settings.
               </p>
             </div>
+
+            {/* Module access: group first, then extras */}
+            <div className="space-y-2">
+              <Label>Module access</Label>
+              <AccessEditor
+                draft={accessDraft}
+                onChange={setAccessDraft}
+                groups={overview?.groups ?? []}
+                modules={overview?.modules ?? []}
+                isAdmin={editingUser.role === "admin"}
+                disabled={isSaving}
+                wasInGroups={liveEditing?.usesGroups ?? true}
+              />
+            </div>
+
+            {/* Branch */}
+            {branches && branches.length > 0 && (
+              <div className="space-y-2">
+                <Label>Branch</Label>
+                <StaggeredDropDown
+                  value={editingUser.branchId ?? ""}
+                  onChange={(val) => handleBranchChange(val)}
+                  disabled={isSaving}
+                  options={[
+                    { value: "", label: "No branch" },
+                    ...branches.map((b) => ({ value: b.id, label: b.name })),
+                  ]}
+                />
+              </div>
+            )}
 
             {/* Timezone */}
             <div className="space-y-2">
@@ -525,8 +765,8 @@ export default function UsersPage() {
                   <p className="text-sm font-medium">Reset password</p>
                   <p className="text-xs text-text-muted">
                     {editingUser.resetPasswordOnNextLogin
-                      ? <>Password reset is already pending. The temporary password is <span className="font-mono font-semibold text-text">12345678</span>. The user will be required to change it on next login.</>
-                      : "Set a temporary password. User must change it on next login."}
+                      ? "A temporary password is pending. Resetting again emails a new one and the old one stops working."
+                      : "Emails them a new temporary password. They must change it when they next sign in."}
                   </p>
                 </div>
                 {resetConfirmOpen ? (
@@ -568,7 +808,7 @@ export default function UsersPage() {
       <RightDrawer
         open={drawerOpen}
         onClose={closeDrawer}
-        title="Create User"
+        title="Add user"
         footer={
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={closeDrawer}>
@@ -576,7 +816,7 @@ export default function UsersPage() {
             </Button>
             <Button onClick={handleCreate} disabled={isSubmitting}>
               {isSubmitting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-              Create User
+              Send invite
             </Button>
           </div>
         }
@@ -607,7 +847,7 @@ export default function UsersPage() {
               onChange={(e) => setFormData((prev) => ({ ...prev, email: e.target.value }))}
             />
             <p className="text-xs text-text-muted">
-              This email will be used for login. A temporary password will be assigned.
+              They sign in with this email. We email them a temporary password, which they change on first sign-in.
             </p>
           </div>
 
@@ -624,9 +864,34 @@ export default function UsersPage() {
               ]}
             />
             <p className="text-xs text-text-muted">
-              Admins can manage users, stages, and all settings
+              Admins open every module and can manage users, stages and all settings
             </p>
           </div>
+
+          <div className="space-y-2">
+            <Label>Module access</Label>
+            <AccessEditor
+              draft={formData.access}
+              onChange={(access) => setFormData((prev) => ({ ...prev, access }))}
+              groups={overview?.groups ?? []}
+              modules={overview?.modules ?? []}
+              isAdmin={formData.role === "admin"}
+            />
+          </div>
+
+          {branches && branches.length > 0 && (
+            <div className="space-y-2">
+              <Label>Branch</Label>
+              <StaggeredDropDown
+                value={formData.branchId}
+                onChange={(val) => setFormData((prev) => ({ ...prev, branchId: val }))}
+                options={[
+                  { value: "", label: "No branch" },
+                  ...branches.map((b) => ({ value: b.id, label: b.name })),
+                ]}
+              />
+            </div>
+          )}
 
           <div className="flex items-center gap-3 rounded-lg border border-border p-4">
             <input
@@ -643,6 +908,31 @@ export default function UsersPage() {
           </div>
         </div>
       </RightDrawer>
+
+      {/* ── Undelivered temporary password ──────────────── */}
+      <Modal
+        open={!!undelivered}
+        onClose={() => setUndelivered(null)}
+        title="The email could not be sent"
+        description={undelivered ? `Give ${undelivered.name} this temporary password yourself. It is shown only once.` : undefined}
+        footer={
+          <div className="flex justify-end">
+            <Button onClick={() => setUndelivered(null)}>Done</Button>
+          </div>
+        }
+      >
+        {undelivered && (
+          <div className="space-y-3 text-sm">
+            <div className="rounded-lg border border-border p-3">
+              <p className="text-xs text-text-muted">Email</p>
+              <p className="font-medium">{undelivered.email}</p>
+              <p className="mt-2 text-xs text-text-muted">Temporary password</p>
+              <p className="select-all font-mono text-base font-semibold">{undelivered.password}</p>
+            </div>
+            <p className="text-xs text-text-muted">They must choose their own password when they first sign in.</p>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
